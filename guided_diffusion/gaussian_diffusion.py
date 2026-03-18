@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from tqdm.auto import tqdm
-
+from .retinex_onestep import retinex_initial, retinex_onestep_rgb
 
 from .posterior_mean_variance import get_mean_processor, get_var_processor
 
@@ -378,8 +378,9 @@ class DDPM(SpacedDiffusion):
         sample = out['mean']
 
         noise = torch.randn_like(x)
-        if t != 0:  # no noise when t == 0
-            sample += torch.exp(0.5 * out['log_variance']) * noise
+        # Add noise only for non-zero timesteps; supports batch sampling safely.
+        nonzero_mask = (t != 0).float().view(-1, *([1] * (x.ndim - 1)))
+        sample += nonzero_mask * torch.exp(0.5 * out['log_variance']) * noise
 
         return {'sample': sample, 'pred_xstart': out['pred_xstart']}
     
@@ -425,8 +426,8 @@ class DDIM(SpacedDiffusion):
         )
 
         sample = mean_pred
-        if t != 0:
-            sample += sigma * noise
+        nonzero_mask = (t != 0).float().view(-1, *([1] * (x.ndim - 1)))
+        sample += nonzero_mask * sigma * noise
         
         return {"sample": sample, "pred_xstart": out["pred_xstart"]}, bfHP
 
@@ -436,6 +437,117 @@ class DDIM(SpacedDiffusion):
         return (coef1 * x_t - pred_xstart) / coef2
 
 
+@register_sampler(name='ddim_retinex')
+class DDIMRetinex(DDIM):
+    """
+    Retinex-as-item2: 每一步用 retinex_onestep_rgb() 对 pred_xstart 做一次物理一致性纠正
+    """
+
+    def p_sample_loop(
+        self,
+        model,
+        x_start,
+        record,
+        low,
+        save_root,
+        img_index,
+        prior_w=0.15,
+        smooth_radius=7,
+        eps=1e-2,
+        L_min=0.08,
+        gain_max=5.0,
+        mix_low=0.9,
+        start_retinex_ratio=0.4,
+        eta=0.0,
+    ):
+        img = x_start
+        device = x_start.device
+        bfHP = retinex_initial(low)  # 只在开始初始化一次
+
+        pbar = tqdm(list(range(self.num_timesteps))[::-1])
+        for idx in pbar:
+            t = torch.tensor([idx] * img.shape[0], device=device)
+
+            start_retinex = int(self.num_timesteps * start_retinex_ratio)
+
+            out, bfHP = self.p_sample(
+                model=model, x=img, t=t,
+                bfHP=bfHP, low=low,
+                prior_w=prior_w,
+                smooth_radius=smooth_radius,
+                eps=eps,
+                L_min=L_min,
+                gain_max=gain_max,
+                mix_low=mix_low,
+                eta=eta,
+                idx=idx, start_retinex=start_retinex
+            )
+            img = out["sample"].detach_()
+
+            # 可选：保存中间过程
+            if record:
+                if idx % 1 == 0:
+                    file_path = os.path.join(save_root, 'progress', str(img_index))
+                    os.makedirs(file_path, exist_ok=True)
+                    temp = img.detach().cpu().clamp(-1, 1)
+                    temp = ((temp + 1) * 0.5 * 255.0).byte().squeeze(0).permute(1, 2, 0).numpy()
+                    imsave(os.path.join(file_path, f"x_{str(idx).zfill(4)}.png"), temp)
+
+        return img
+
+    def p_sample(
+        self,
+        model,
+        x,
+        t,
+        bfHP,
+        low,
+        prior_w=0.15,
+        smooth_radius=7,
+        eps=1e-2,
+        L_min=0.08,
+        gain_max=5.0,
+        mix_low=0.9,
+        eta=0.0,
+        idx=None,
+        start_retinex=None,
+    ):
+        out = self.p_mean_variance(model, x, t)
+
+        # === item2 (Retinex rectification) ===
+        do_retinex = (start_retinex is None) or (idx is not None and idx <= start_retinex)
+        if do_retinex:
+            out["pred_xstart"], bfHP = retinex_onestep_rgb(
+                x_pre=out["pred_xstart"], low_rgb=low, hyper=bfHP,
+                prior_w=prior_w,
+                smooth_radius=smooth_radius,
+                eps=eps,
+                L_min=L_min,
+                gain_max=gain_max,
+                mix_low=mix_low,
+            )
+
+        # === 跟原 DDIM 一样，继续用纠正后的 pred_xstart 推进到 x_{t-1} ===
+        eps_pred = self.predict_eps_from_x_start(x, t, out["pred_xstart"])
+
+        alpha_bar = extract_and_expand(self.alphas_cumprod, t, x)
+        alpha_bar_prev = extract_and_expand(self.alphas_cumprod_prev, t, x)
+
+        sigma = (eta * torch.sqrt((1 - alpha_bar_prev) / (1 - alpha_bar)) *
+                 torch.sqrt(1 - alpha_bar / alpha_bar_prev))
+        noise = torch.randn_like(x)
+
+        mean_pred = (
+            out["pred_xstart"] * torch.sqrt(alpha_bar_prev) +
+            torch.sqrt(1 - alpha_bar_prev - sigma ** 2) * eps_pred
+        )
+
+        sample = mean_pred
+        nonzero_mask = (t != 0).float().view(-1, *([1] * (x.ndim - 1)))
+        sample += nonzero_mask * sigma * noise
+
+        return {"sample": sample, "pred_xstart": out["pred_xstart"]}, bfHP
+    
 # =================
 # Helper functions
 # =================
